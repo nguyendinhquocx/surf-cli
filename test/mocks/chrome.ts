@@ -47,6 +47,12 @@ type ChromeMock = {
       removeListener: ReturnType<typeof vi.fn>;
     };
   };
+  webRequest: {
+    onHeadersReceived: {
+      addListener: ReturnType<typeof vi.fn>;
+      removeListener: ReturnType<typeof vi.fn>;
+    };
+  };
   webNavigation: {
     getAllFrames: ReturnType<typeof vi.fn>;
     onCompleted: {
@@ -69,6 +75,12 @@ type ChromeMock = {
       addListener: ReturnType<typeof vi.fn>;
       removeListener: ReturnType<typeof vi.fn>;
     };
+  };
+  action: {
+    setBadgeText: ReturnType<typeof vi.fn>;
+    setBadgeBackgroundColor: ReturnType<typeof vi.fn>;
+    setBadgeTextColor: ReturnType<typeof vi.fn>;
+    setTitle: ReturnType<typeof vi.fn>;
   };
   runtime: {
     sendMessage: ReturnType<typeof vi.fn>;
@@ -176,6 +188,12 @@ export function createChromeMock(): ChromeMock {
         removeListener: vi.fn(),
       },
     },
+    webRequest: {
+      onHeadersReceived: {
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+      },
+    },
     webNavigation: {
       getAllFrames: vi.fn().mockResolvedValue([]),
       onCompleted: {
@@ -198,6 +216,12 @@ export function createChromeMock(): ChromeMock {
         addListener: vi.fn(),
         removeListener: vi.fn(),
       },
+    },
+    action: {
+      setBadgeText: vi.fn().mockResolvedValue(undefined),
+      setBadgeBackgroundColor: vi.fn().mockResolvedValue(undefined),
+      setBadgeTextColor: vi.fn().mockResolvedValue(undefined),
+      setTitle: vi.fn().mockResolvedValue(undefined),
     },
     runtime: {
       sendMessage: vi.fn().mockResolvedValue(undefined),

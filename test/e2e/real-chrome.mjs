@@ -623,8 +623,24 @@ try {
   });
   const crossOriginBase = `http://127.0.0.1:${crossOriginServer.address().port}`;
 
+  const boundRequests = [];
   server = createServer((request, response) => {
     if (harvestApi(request, response)) return;
+    if (request.url === "/bound-api") {
+      // Chrome sends Sec-Fetch-Dest on every request here; Node's fetch doesn't.
+      boundRequests.push(request.headers["sec-fetch-dest"] ? "tab" : "direct");
+      response.writeHead(200, {
+        "content-type": "application/json",
+        "secure-session-registration": '(ES256);path="/bound-register";challenge="c"',
+      });
+      response.end(JSON.stringify({ items: [{ title: "bound" }] }));
+      return;
+    }
+    if (request.url === "/signed-out-api") {
+      response.writeHead(403, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: "sign in first" }));
+      return;
+    }
     const extraPage = fixturePages(request, { crossOriginBase });
     if (extraPage !== null) {
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -763,6 +779,23 @@ setInterval(() => {}, 60_000);
 
   const worker = await workerTarget.worker();
   if (!worker) throw new Error("Could not access the Surf service worker");
+  // The toolbar badge, as the user sees it: none while connected on the same version. This first
+  // check matches the manifest's default too; the host-down and versions-differ checks below show
+  // onDisconnect and HOST_READY setting it.
+  const toolbar = () =>
+    worker.evaluate(async () => ({
+      text: await chrome.action.getBadgeText({}),
+      title: await chrome.action.getTitle({}),
+    }));
+  const expectToolbar = async (expected, label) => {
+    let seen;
+    await waitFor(async () => {
+      seen = await toolbar();
+      return seen.text === expected.text && seen.title === expected.title;
+    }, `${label} badge (last seen ${JSON.stringify(seen)})`, 4_000);
+    console.log(`toolbar ${label}: ${JSON.stringify(seen)}`);
+  };
+  await expectToolbar({ text: "", title: "Connected" }, "connected");
   const directText = await worker.evaluate(
     async (tabId) => await chrome.tabs.sendMessage(tabId, { type: "GET_PAGE_TEXT" }, { frameId: 0 }),
     fixtureTab.id,
@@ -1708,6 +1741,51 @@ setInterval(() => {}, 60_000);
     throw new Error(`network.wait/network.replay failed: ${JSON.stringify({ firstFeedPage, secondPage })}`);
   }
 
+  // A read whose direct and tab steps both answer 403 says the user may be signed out of the site.
+  writeFileSync(
+    join(harvestPlaybook, "ops/signed-out.json"),
+    JSON.stringify({ id: "signed-out", request: { url: `${baseUrl}/signed-out-api` }, extract: { records: "$.items", fields: { title: "title" } } }),
+  );
+  const signedOut = await useHarvest("signed-out").then(
+    (stdout) => ({ stdout, stderr: "" }),
+    (error) => ({ code: error.code, stdout: error.stdout ?? "", stderr: error.stderr ?? "" }),
+  );
+  const signedOutHint = "All steps failed (direct: status 403; tab: status 403); you may be signed out of 127.0.0.1: sign in there in Chrome, then rerun";
+  if (!signedOut.code || !`${signedOut.stdout}${signedOut.stderr}`.includes(signedOutHint)) {
+    throw new Error(`a read refused by every step did not hint at signing in: ${JSON.stringify(signedOut)}`);
+  }
+  console.log(`signed-out hint: ${signedOut.stderr.trim() || signedOut.stdout.trim()}`);
+
+  // A site whose response Chrome sees with Secure-Session-Registration (a device-bound session)
+  // gets its reads from the tab only. On localhost, so the 127.0.0.1 reads above and below keep direct.
+  const boundUrl = `http://localhost:${address.port}/bound-api`;
+  writeFileSync(
+    join(harvestPlaybook, "ops/bound.json"),
+    JSON.stringify({ id: "bound", request: { url: boundUrl }, extract: { records: "$.items", fields: { title: "title" } } }),
+  );
+  const beforeBound = JSON.parse(await useHarvest("bound", "--json"));
+  const boundPage = await browser.newPage();
+  await boundPage.goto(boundUrl);
+  await boundPage.close();
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const afterBound = JSON.parse(await useHarvest("bound", "--json"));
+  const boundSkip = "localhost binds its sign-in to this device, so the tab sends this request";
+  // Requests: direct (first run), the page load, tab (second run, its direct step skipped).
+  if (
+    beforeBound.via !== "direct" ||
+    afterBound.via !== "tab" ||
+    afterBound.attempts?.[0]?.via !== "direct" ||
+    !afterBound.attempts[0].error.includes(boundSkip) ||
+    boundRequests.join(",") !== "direct,tab,tab"
+  ) {
+    throw new Error(`a device-bound site still got a direct read: ${JSON.stringify({ beforeBound, afterBound, boundRequests })}`);
+  }
+  console.log(`device-bound: before ${beforeBound.via}, after ${afterBound.via} (${afterBound.attempts[0].error}); requests ${boundRequests.join(",")}`);
+
+  // A tab opened before the extension reloads below; its content script goes with the old extension.
+  const staleTabId = String(tabIdFromOutput(await runSurf("tab.new", `${baseUrl}/list`)));
+  await runSurf("wait.element", "#tracked", "--tab-id", staleTabId, "--json");
+
   // Last, because it restarts the native host: a host reporting another version makes
   // each command print one stderr line, while its stdout stays the same.
   const tabListBeforeSkew = await runSurf("tab.list");
@@ -1715,6 +1793,8 @@ setInterval(() => {}, 60_000);
   const matchingHostPid = Number.parseInt(readFileSync(hostPidPath, "utf8"), 10);
   rmSync(hostPidPath);
   await terminateProcess(matchingHostPid, "Surf native host");
+  // The extension retries the host after 5 s; until then its badge says the host is down.
+  await expectToolbar({ text: "×", title: "Host not running · run surf doctor" }, "host down");
   await waitFor(() => existsSync(hostPidPath), "restarted Surf native-host PID", 30_000);
   let skewed;
   await waitFor(async () => {
@@ -1729,6 +1809,7 @@ setInterval(() => {}, 60_000);
   if (skewed.stderr !== expectedSkewLine || skewed.stdout !== tabListBeforeSkew) {
     throw new Error(`version mismatch was not reported as one stderr line: ${JSON.stringify(skewed)}`);
   }
+  await expectToolbar({ text: "!", title: "CLI older than extension · run surf update" }, "versions differ");
 
   // surf update's reload, through the live host: the extension reloads itself from disk and
   // starts a fresh native host, now from the restored wrapper, that the extension greets again.
@@ -1756,6 +1837,181 @@ setInterval(() => {}, 60_000);
     throw new Error(`the extension did not reload and reconnect: ${JSON.stringify({ reload, skewedHostPid, reloadedHostPid })}`);
   }
 
+  // The tab opened before the reload answers: surf loads its script there again, once. Each Surf
+  // world on the page (the old extension's and the new one's; the page has no frames) counts the
+  // popstate listeners its script copies added, so a second copy would show as a 2, even while a
+  // command keeps the script busy.
+  const stalePage = (await browser.pages()).find((page) => page.url() === `${baseUrl}/list`);
+  const contentScriptCopies = async () => {
+    const session = await stalePage.createCDPSession();
+    const surfWorlds = [];
+    session.on("Runtime.executionContextCreated", ({ context }) => {
+      if (context.name === "Surf") surfWorlds.push(context.id);
+    });
+    await session.send("Runtime.enable");
+    const copies = [];
+    for (const contextId of surfWorlds) {
+      const { result } = await session.send("Runtime.evaluate", { expression: "window", contextId });
+      const { listeners } = await session.send("DOMDebugger.getEventListeners", { objectId: result.objectId });
+      copies.push(listeners.filter((listener) => listener.type === "popstate").length);
+    }
+    await session.detach();
+    return copies.join(",");
+  };
+  const copiesBeforeRead = await contentScriptCopies();
+  // Two commands at once find the script gone; they share one injection.
+  const [staleRead, twinRead] = await Promise.all([
+    runSurf("read", "--tab-id", staleTabId),
+    runSurf("read", "--tab-id", staleTabId),
+  ]);
+  const copiesAfterRead = await contentScriptCopies();
+  const [busyWait, busyRead] = await Promise.all([
+    runSurf("wait.dom", "--stable", "1500", "--tab-id", staleTabId, "--json"),
+    new Promise((resolve) => setTimeout(resolve, 300)).then(() => runSurf("read", "--tab-id", staleTabId)),
+  ]);
+  const copiesAfterBusyRead = await contentScriptCopies();
+  if (
+    !staleRead.includes('link "open"') ||
+    !twinRead.includes('link "open"') ||
+    !busyRead.includes('link "open"') ||
+    !busyWait ||
+    copiesBeforeRead !== "1" ||
+    copiesAfterRead !== "1,1" ||
+    copiesAfterBusyRead !== "1,1"
+  ) {
+    throw new Error(
+      `a tab from before the reload was not read with one new script: ${JSON.stringify({ staleRead, twinRead, busyRead, copiesBeforeRead, copiesAfterRead, copiesAfterBusyRead })}`,
+    );
+  }
+
+  // Excluded sites: Chrome resolves localhost and its subdomains to this machine, so localhost
+  // stands in for a bank. A tab already on it can't be captured; going there or to a subdomain is
+  // refused; 127.0.0.1, the same server under another name, still opens; unexclude allows it again.
+  const port = new URL(baseUrl).port;
+  const excludedTabId = String(tabIdFromOutput(await runSurf("tab.new", `http://localhost:${port}/fixture`)));
+  const excludeOut = await runSurf("config", "exclude", "localhost");
+  const excludeRefusal = "localhost is excluded (surf config exclude); surf config unexclude localhost allows it";
+  const excludedGo = await runSurfExpectingFailure("go", `http://localhost:${port}/list`, "--tab-id", excludedTabId, "--no-screenshot");
+  const excludedNew = await runSurfExpectingFailure("tab.new", `http://app.localhost:${port}/fixture`);
+  const excludedNetwork = await runSurfExpectingFailure("network", "--last", "5", "--tab-id", excludedTabId);
+  const excludedUse = await runSurfExpectingFailure("use", "page", "read", "--tab-id", excludedTabId);
+  const tabsWhileExcluded = JSON.parse(await runSurf("tab.list", "--json"));
+  await runSurf("go", `${baseUrl}/list`, "--tab-id", excludedTabId, "--no-screenshot", "--json");
+  const unexcludeOut = await runSurf("config", "unexclude", "localhost");
+  await runSurf("go", `http://localhost:${port}/fixture`, "--tab-id", excludedTabId, "--no-screenshot", "--json");
+  const excludedTabUrl = JSON.parse(await runSurf("tab.list", "--json")).find((tab) => String(tab.id) === excludedTabId)?.url;
+  await runSurf("tab.close", "--id", excludedTabId, "--json");
+  if (
+    excludeOut !== "Excluded localhost and its subdomains\n" ||
+    ![excludedGo, excludedNew, excludedNetwork, excludedUse].every((refused) => refused.stderr.includes(`Error: ${excludeRefusal}`)) ||
+    tabsWhileExcluded.some((tab) => tab.url.includes("app.localhost") || tab.url.endsWith(`localhost:${port}/list`)) ||
+    unexcludeOut !== "Allowed localhost\n" ||
+    excludedTabUrl !== `http://localhost:${port}/fixture`
+  ) {
+    throw new Error(
+      `excluded sites were not refused as expected: ${JSON.stringify({ excludeOut, excludedGo, excludedNew, excludedNetwork, excludedUse, tabsWhileExcluded, unexcludeOut, excludedTabUrl })}`,
+    );
+  }
+
+  // Site-scoped remote credentials, last because the host restarts with a TCP listener. The
+  // listener's address is pinned to 127.0.0.1 (a preload, as the protocol tests do), since
+  // SURF_LISTEN takes only Tailnet addresses. localhost stands in for the client's site; 127.0.0.1,
+  // the same server under another name, is outside it. The host and these commands share the
+  // test HOME, so the credentials live in its ~/.surf/remote.
+  const scopedCredential = join(scratch, "scoped.json");
+  const fullCredential = join(scratch, "full.json");
+  const scopedAuthorize = await runSurf("remote", "authorize", "scoped", "--sites", "localhost", "--output", scopedCredential).catch((error) => error);
+  const fullAuthorize = await runSurf("remote", "authorize", "full", "--output", fullCredential).catch((error) => error);
+  const listenPort = await new Promise((resolve) => {
+    const probe = createServer().listen(0, "127.0.0.1", () => {
+      const { port: free } = probe.address();
+      probe.close(() => resolve(free));
+    });
+  });
+  const listenPreload = join(scratch, "listen-preload.cjs");
+  writeFileSync(
+    listenPreload,
+    `require(${JSON.stringify(join(repo, "native/listener.cjs"))}).parseListenEndpoint = () => ({ host: "127.0.0.1", port: ${listenPort}, display: "127.0.0.1:${listenPort}" });\n`,
+  );
+  writeFileSync(
+    nativeManifest.path,
+    hostWrapper(
+      `export SURF_LISTEN=100.64.1.1:${listenPort}\nexport NODE_OPTIONS=${JSON.stringify(`--require ${listenPreload}`)}\n`,
+    ),
+  );
+  const localHostPid = Number.parseInt(readFileSync(hostPidPath, "utf8"), 10);
+  rmSync(hostPidPath);
+  await terminateProcess(localHostPid, "Surf native host");
+  await waitFor(() => existsSync(hostPidPath), "Surf native host with a listener", 30_000);
+  await waitFor(() => runSurf("tab.list").then(() => true, () => false), "Surf native host with a listener to answer", 30_000);
+  const remoteSurf = (credential, ...args) =>
+    execFileAsync(process.execPath, [join(repo, "native/cli.cjs"), ...args], {
+      cwd: repo,
+      env: { ...env, SURF_REMOTE: `127.0.0.1:${listenPort}`, SURF_REMOTE_CREDENTIAL: credential },
+      timeout: 20_000,
+    }).then(
+      ({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
+      (error) => ({ code: error.code, stdout: error.stdout ?? "", stderr: error.stderr ?? "" }),
+    );
+  const otherTabId = String(tabIdFromOutput(await runSurf("tab.new", `${baseUrl}/fixture?other-site`)));
+  const scoped = {
+    newSubdomain: await remoteSurf(scopedCredential, "tab.new", `http://app.localhost:${port}/fixture?scoped`),
+  };
+  const scopedTabId = String(tabIdFromOutput(scoped.newSubdomain.stdout));
+  Object.assign(scoped, {
+    readOwn: await remoteSurf(scopedCredential, "page.text", "--tab-id", scopedTabId),
+    goOther: await remoteSurf(scopedCredential, "go", `${baseUrl}/list`, "--tab-id", scopedTabId, "--no-screenshot"),
+    newOther: await remoteSurf(scopedCredential, "tab.new", `${baseUrl}/fixture?scoped-other`),
+    readOther: await remoteSurf(scopedCredential, "page.text", "--tab-id", otherTabId),
+    tabList: await remoteSurf(scopedCredential, "tab.list"),
+  });
+  const full = {
+    readOther: await remoteSurf(fullCredential, "page.text", "--tab-id", otherTabId),
+    tabList: await remoteSurf(fullCredential, "tab.list", "--json"),
+  };
+  const tabsAfterScoped = JSON.parse(await runSurf("tab.list", "--json"));
+  // One command that takes the tab off the site with js, then acts again: the last step is refused.
+  scoped.batchLeaves = await remoteSurf(
+    scopedCredential,
+    "batch",
+    "--tab-id",
+    scopedTabId,
+    "--actions",
+    JSON.stringify([
+      { type: "js", code: `location.href = ${JSON.stringify(`${baseUrl}/list`)}` },
+      { type: "wait", ms: 2000 },
+      { type: "js", code: "document.title" },
+    ]),
+  );
+  const scopedSites = "this client's sites (localhost)";
+  const scopedExpected = {
+    goOther: `Error: 127.0.0.1 is not one of ${scopedSites}`,
+    newOther: `Error: 127.0.0.1 is not one of ${scopedSites}`,
+    readOther: `Error: The tab is on 127.0.0.1, which is not one of ${scopedSites}`,
+    tabList: "Error: tab.list isn't allowed for a client limited to sites (localhost)",
+    batchLeaves: `The tab is on 127.0.0.1, which is not one of ${scopedSites}`,
+  };
+  const scopedProof = { scopedAuthorize, fullAuthorize, scoped, full, tabsAfterScoped };
+  if (
+    !String(scopedAuthorize).includes("Sites: localhost\n") ||
+    !String(fullAuthorize).includes("Sites: all (no --sites)\n") ||
+    scoped.newSubdomain.code !== 0 ||
+    scoped.readOwn.code !== 0 ||
+    !scoped.readOwn.stdout.trim() ||
+    !Object.entries(scopedExpected).every(([name, line]) => scoped[name].code === 1 && scoped[name].stderr.includes(line)) ||
+    full.readOther.code !== 0 ||
+    !full.readOther.stdout.trim() ||
+    full.tabList.code !== 0 ||
+    !JSON.parse(full.tabList.stdout).some((tab) => String(tab.id) === otherTabId) ||
+    tabsAfterScoped.some((tab) => tab.url === `${baseUrl}/list` && String(tab.id) === scopedTabId) ||
+    tabsAfterScoped.some((tab) => tab.url.endsWith("?scoped-other"))
+  ) {
+    throw new Error(`site-scoped credentials were not enforced as expected: ${JSON.stringify(scopedProof)}`);
+  }
+  if (process.env.SURF_E2E_PROOF_DIR) {
+    writeFileSync(join(process.env.SURF_E2E_PROOF_DIR, "scoped-credentials.json"), JSON.stringify(scopedProof, null, 2));
+  }
+
   console.log(
     JSON.stringify(
       {
@@ -1769,6 +2025,8 @@ setInterval(() => {}, 60_000);
         pageChanges: { noopLatency },
         upload: { viaButton: "resume.txt", viaInput: "cover.txt", noChooserMs },
         harvest: { replay: replayed.value.length, drive: driven.value.length, collect: collected.length },
+        excludedSites: { refused: ["go", "tab.new", "network", "use"], excludeRefusal },
+        scopedCredentials: { refused: Object.keys(scopedExpected), allowed: ["tab.new on a subdomain", "page.text on its tab"] },
         screenshotBytes: png.length,
         serviceWorker: workerTarget.url(),
       },

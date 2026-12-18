@@ -7,7 +7,8 @@ for (const stream of [process.stdout, process.stderr]) {
 const fs = require("fs");
 const path = require("path");
 const { execFileSync, execSync } = require("child_process");
-const { loadConfig, getConfigPath, createStarterConfig, STARTER_CONFIG } = require("./config.cjs");
+const { loadConfig, getConfigPath, createStarterConfig, STARTER_CONFIG, readExcludedSites, writeExcludedSites } = require("./config.cjs");
+const { normalizeSiteHost, hostMatches } = require("./site-match.cjs");
 const networkFormatters = require("./formatters/network.cjs");
 const { formatPageChanges } = require("./formatters/page-changes.cjs");
 const {
@@ -183,16 +184,21 @@ if (args[0] === "remote" && !helpRequested()) {
       const label = remoteArgs[1];
       const outputIndex = remoteArgs.indexOf("--output");
       const output = outputIndex === -1 ? undefined : remoteArgs[outputIndex + 1];
-      if (!label || !output || output.startsWith("--")) throw new Error("Usage: surf remote authorize <label> --output <credential-file>");
-      const client = authorizeClient(label, output, stateDir);
+      const sitesIndex = remoteArgs.indexOf("--sites");
+      const sites = sitesIndex === -1 ? undefined : remoteArgs[sitesIndex + 1];
+      if (!label || label.startsWith("--") || !output || output.startsWith("--") || (sitesIndex !== -1 && (!sites || sites.startsWith("--")))) {
+        throw new Error("Usage: surf remote authorize <label> [--sites <host,host>] --output <credential-file>");
+      }
+      const client = authorizeClient(label, output, stateDir, { sites });
       console.log(`Authorized remote client: ${client.label}`);
+      console.log(`Sites: ${client.sites ? client.sites.join(", ") : "all (no --sites)"}`);
       console.log(`Credential: ${client.output}`);
       process.exit(0);
     }
     if (subcommand === "list") {
       const clients = listClients(stateDir);
       if (clients.length === 0) console.log("No authorized remote clients.");
-      else for (const client of clients) console.log(`${client.label}\t${client.id}\t${client.createdAt}`);
+      else for (const client of clients) console.log(`${client.label}\t${client.id}\t${client.createdAt}\t${client.sites ? client.sites.join(",") : "all sites"}`);
       process.exit(0);
     }
     if (subcommand === "revoke") {
@@ -202,7 +208,7 @@ if (args[0] === "remote" && !helpRequested()) {
       console.log(`Revoked remote client: ${label}`);
       process.exit(0);
     }
-    console.error("Usage: surf remote authorize <label> --output <credential-file> | list | revoke <label>");
+    console.error("Usage: surf remote authorize <label> [--sites <host,host>] --output <credential-file> | list | revoke <label>");
     process.exit(1);
   } catch (error) {
     console.error(`Error: ${error.message}`);
@@ -1788,12 +1794,18 @@ const TOOLS = {
     desc: "Remote access credentials (run on the browser host)",
     commands: {
       "remote authorize": {
-        desc: "Create a credential file for a remote client (full Surf authority, mode 0600)",
+        desc: "Create a credential file for a remote client (mode 0600); without --sites it has full Surf authority",
         args: ["label"],
-        opts: { output: "Credential file to write (required)" },
-        examples: [{ cmd: "remote authorize laptop --output ./laptop.json", desc: "Authorize a client" }],
+        opts: {
+          output: "Credential file to write (required)",
+          sites: "Limit the client to these sites and their subdomains, comma-separated; it can't open, read or act on any other",
+        },
+        examples: [
+          { cmd: "remote authorize laptop --output ./laptop.json", desc: "Authorize a client" },
+          { cmd: "remote authorize agent --sites github.com,example.com --output ./agent.json", desc: "Authorize a client for two sites only" },
+        ],
       },
-      "remote list": { desc: "List authorized remote clients", args: [] },
+      "remote list": { desc: "List authorized remote clients and their sites", args: [] },
       "remote revoke": { desc: "Revoke a remote client", args: ["label"] },
     },
   },
@@ -1809,10 +1821,15 @@ const TOOLS = {
         examples: [{ cmd: "update", desc: "Update and print the versions before and after" }],
       },
       config: {
-        desc: "Print the surf.json config in use",
+        desc: "Print the surf.json config in use, or exclude sites surf must not open",
         args: [],
         opts: { init: "Create a starter surf.json", path: "Print the config file path" },
-        examples: [{ cmd: "config --init", desc: "Create a starter config" }],
+        examples: [
+          { cmd: "config --init", desc: "Create a starter config" },
+          { cmd: "config exclude mybank.com", desc: "Refuse go, tab.new, network capture, hook and use on mybank.com and its subdomains" },
+          { cmd: "config unexclude mybank.com", desc: "Allow mybank.com again" },
+          { cmd: "config exclude", desc: "List the excluded sites (kept in ~/surf.json)" },
+        ],
       },
       server: { desc: "Start the MCP server (stdio) for Claude Desktop/Cursor", args: [] },
       "extension-path": { desc: "Print the path of the unpacked extension (dist/) to load in the browser", args: [] },
@@ -2205,7 +2222,7 @@ More Help:
   --remote-tls             Use TLS through a TLS-terminating reverse proxy
   --remote-tls-ca <path>   Replace system roots with a custom CA bundle
   --remote-tls-server-name <name>  Override TLS SNI and certificate identity
-  surf remote authorize <label> --output <path>
+  surf remote authorize <label> [--sites <host,host>] --output <path>
   surf remote list | surf remote revoke <label>
   surf --help-full           All commands
   surf --llm-context         Compact reference for AI agents
@@ -2551,7 +2568,15 @@ if (args[0] === "update" && !helpRequested()) {
 if (args[0] === "install") {
   const { spawnSync } = require("child_process");
   const scriptPath = require("path").resolve(__dirname, "../scripts/install-native-host.cjs");
-  const installArgs = args.slice(1);
+  const agentConfig = require("./agent-config.cjs");
+  let agents;
+  let installArgs;
+  try {
+    ({ agents, rest: installArgs } = agentConfig.takeAgentArgs(args.slice(1)));
+  } catch (error) {
+    console.error(`Error: ${error.message}`);
+    process.exit(1);
+  }
 
   if (installArgs[0] === "--help" || installArgs[0] === "-h") {
     console.log(`
@@ -2576,9 +2601,12 @@ Options:
                   Persist the local POSIX socket mode (default: 600); 660 requires --socket-group.
   --socket-group <group-or-gid>
                   Persist the local POSIX socket group for mode 660.
+  --agent <name>  Also add surf's MCP server to an agent's config: claude, codex, cursor
+                  Multiple: --agent claude,codex. Backs the file up first.
 
 Examples:
   surf install
+  surf install --agent claude
   surf install --browser brave
   surf install --browser all
   surf install --target linux
@@ -2591,7 +2619,24 @@ Examples:
   const result = spawnSync(process.execPath, [scriptPath, ...installArgs], {
     stdio: "inherit",
   });
-  process.exit(result.status || 0);
+  if (result.status || agents.length === 0) process.exit(result.status || 0);
+
+  let failed = false;
+  let changed = false;
+  console.log("\nAgent MCP server:");
+  for (const agent of agents) {
+    try {
+      const outcome = agentConfig.configureAgent(agent);
+      changed ||= outcome.status !== "unchanged";
+      console.log(`  ${agentConfig.formatAgentResult(outcome)}`);
+    } catch (error) {
+      failed = true;
+      const { label, file } = agentConfig.AGENTS[agent];
+      console.error(`  ${label}: Could not update ~/${file}: ${error.message}. It was left as it was.`);
+    }
+  }
+  if (changed) console.log("  Restart the agent to load surf's tools.");
+  process.exit(failed ? 1 : 0);
 }
 
 if (args[0] === "uninstall") {
@@ -2657,6 +2702,46 @@ if (TOOLS[args[0]] && args.length === 1) {
     showGroupHelp(args[0]);
     process.exit(0);
   }
+}
+
+if (args[0] === "config" && (args[1] === "exclude" || args[1] === "unexclude")) {
+  const [, action, ...rest] = args;
+  const hosts = rest.filter((arg) => !arg.startsWith("--"));
+  try {
+    const current = readExcludedSites();
+    if (hosts.length === 0) {
+      if (action === "unexclude") throw new Error("name a site: surf config unexclude <host>");
+      console.log(current.length > 0 ? current.join("\n") : "No sites excluded");
+      process.exit(0);
+    }
+    const named = hosts.map((host) => {
+      const normalized = normalizeSiteHost(host);
+      if (!normalized) throw new Error(`${host} isn't a host name, such as mybank.com`);
+      return normalized;
+    });
+    let next = current;
+    for (const host of named) {
+      if (action === "exclude") {
+        const covering = next.find((item) => hostMatches(host, item));
+        if (covering) console.log(covering === host ? `${host} is already excluded` : `${host} is already excluded, under ${covering}`);
+        else {
+          next = [...next, host];
+          console.log(`Excluded ${host} and its subdomains`);
+        }
+      } else if (next.includes(host)) {
+        next = next.filter((item) => item !== host);
+        console.log(`Allowed ${host}`);
+      } else {
+        const covering = next.find((item) => hostMatches(host, item));
+        console.log(covering ? `${host} isn't excluded itself; it falls under ${covering}: surf config unexclude ${covering}` : `${host} isn't excluded`);
+      }
+    }
+    if (next !== current) writeExcludedSites(next);
+  } catch (error) {
+    console.error(`Error: ${error.message}`);
+    process.exit(1);
+  }
+  process.exit(0);
 }
 
 if (args[0] === "config") {
