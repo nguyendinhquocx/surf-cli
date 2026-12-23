@@ -148,6 +148,22 @@ function fixturePages(request, { crossOriginBase }) {
 <script>document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = '<iframe id="shadowed" src="/fixture?shadowed" width="200" height="60"></iframe>';</script>
 </body></html>`;
   }
+  if (url.pathname === "/framed-login") {
+    // A sign-in form from another site, in a frame, as many sites have it.
+    return `<!doctype html><html><head><title>Framed sign in</title></head><body><p>framedloginwords</p>
+<iframe src="http://localhost:${url.searchParams.get("port")}/login" width="400" height="300"></iframe></body></html>`;
+  }
+  if (url.pathname === "/shadow-login") {
+    // A sign-in form in a closed shadow root, below an icon: only HTML elements can have such a root.
+    return `<!doctype html><html><head><title>Shadow sign in</title></head><body><p>shadowloginwords</p>
+<svg width="10" height="10"><circle r="5"/></svg><div id="host"></div>
+<script>document.querySelector("#host").attachShadow({ mode: "closed" }).innerHTML = '<input type="password">';</script></body></html>`;
+  }
+  if (url.pathname === "/feed") {
+    return `<!doctype html><html><head><title>Archive feed</title></head><body>
+<article><h2>First post</h2><p>nothing special</p></article><article><h2>Second post</h2><p>quillmarker sits in the second article</p></article>
+<form hidden><input type="password"></form></body></html>`;
+  }
   if (url.pathname === "/login") {
     return `<!doctype html><html><head><title>Sign in - Surf fixture</title></head>
 <body><main><h1>Sign in</h1><form><label>Email <input type="email" name="email"></label>
@@ -795,7 +811,7 @@ setInterval(() => {}, 60_000);
     }, `${label} badge (last seen ${JSON.stringify(seen)})`, 4_000);
     console.log(`toolbar ${label}: ${JSON.stringify(seen)}`);
   };
-  await expectToolbar({ text: "", title: "Connected" }, "connected");
+  await expectToolbar({ text: "", title: "Connected · click to save and close this window's tabs" }, "connected");
   const directText = await worker.evaluate(
     async (tabId) => await chrome.tabs.sendMessage(tabId, { type: "GET_PAGE_TEXT" }, { frameId: 0 }),
     fixtureTab.id,
@@ -1913,6 +1929,307 @@ setInterval(() => {}, 60_000);
     );
   }
 
+  // The tab archive, on a window of its own: a browser tab group with a feed and a page whose frame
+  // asks for a password, a page on a links-only site, one on an excluded site, a pinned tab and a
+  // browser page. localhost and docs.localhost stand in for the listed sites.
+  const archiveWindow = (await runSurf("window.new", `${baseUrl}/feed`)).match(/Window (\d+)/)[1];
+  const openInArchiveWindow = async (url) => tabIdFromOutput(await runSurf("tab.new", url, "--window-id", archiveWindow));
+  const archiveWindowTabs = async () =>
+    JSON.parse(await runSurf("tab.list", "--json")).filter((tab) => String(tab.windowId) === archiveWindow);
+  const feedTabId = (await archiveWindowTabs())[0].id;
+  const framedLoginTabId = await openInArchiveWindow(`${baseUrl}/framed-login?port=${port}`);
+  await openInArchiveWindow(`http://docs.localhost:${port}/feed`);
+  const excludedArchiveTabId = await openInArchiveWindow(`http://bank.localhost:${port}/feed`);
+  const pinnedTabId = await openInArchiveWindow(`${baseUrl}/fixture?pinned`);
+  await openInArchiveWindow("chrome://version/");
+  await openInArchiveWindow(`${baseUrl}/shadow-login`);
+  // Pinned from a page of the extension: `worker` is gone since the extension reloaded.
+  const extensionPage = await browser.newPage();
+  await extensionPage.goto(`chrome-extension://${extensionId}/options/options.html`);
+  await extensionPage.evaluate((tabId) => chrome.tabs.update(tabId, { pinned: true }), pinnedTabId);
+  await extensionPage.close();
+  await runSurf("tab.group", "--name", "Archive e2e", "--color", "red", "--tabs", `${feedTabId},${framedLoginTabId}`);
+  await runSurf("wait.load", "--tab-id", String(framedLoginTabId));
+  await runSurf("archive", "private", "add", "docs.localhost");
+  await runSurf("config", "exclude", "bank.localhost");
+  const archiveDb = join(home, ".surf/state/archive/archive.db");
+
+  const archivePlan = JSON.parse(await runSurf("archive", "save", "--window-id", archiveWindow, "--dry-run", "--json"));
+  const tabsAfterPlan = await archiveWindowTabs();
+  if (archivePlan.pages.length !== 5 || archivePlan.skipped.length !== 2 || tabsAfterPlan.length !== 7 || existsSync(archiveDb)) {
+    throw new Error(`archive save --dry-run was not a preview: ${JSON.stringify({ archivePlan, tabsAfterPlan })}`);
+  }
+  const archiveSaved = JSON.parse(await runSurf("archive", "save", "--window-id", archiveWindow, "--close", "--json"));
+  const savedAs = Object.fromEntries(archiveSaved.pages.map((page) => [page.url.replace(`:${port}`, "").replace(/\?.*/, ""), page.linkReason ?? page.saved]));
+  const expectedSaves = {
+    "http://127.0.0.1/feed": "text",
+    "http://127.0.0.1/framed-login": "it shows a password field",
+    "http://127.0.0.1/shadow-login": "it shows a password field",
+    "http://docs.localhost/feed": "docs.localhost is on the links-only list",
+    "chrome://version/": "not a web page",
+  };
+  const leftOpen = (await archiveWindowTabs()).map((tab) => tab.id).sort();
+  if (
+    JSON.stringify(Object.entries(savedAs).sort()) !== JSON.stringify(Object.entries(expectedSaves).sort()) ||
+    !archiveSaved.pages.every((page) => page.closed) ||
+    JSON.stringify(leftOpen) !== JSON.stringify([excludedArchiveTabId, pinnedTabId].sort())
+  ) {
+    throw new Error(`archive save --close did not follow its rules: ${JSON.stringify({ archiveSaved, leftOpen })}`);
+  }
+  const groupsAfterSave = await runSurf("tab.groups");
+  const archiveFound = await runSurf("archive", "search", "quillmarker");
+  const archiveNotFound = await runSurf("archive", "search", "framedloginwords");
+  const feedPage = archiveSaved.pages.find((page) => page.saved === "text");
+  const archiveShown = await runSurf("archive", "show", feedPage.id);
+  if (
+    groupsAfterSave.includes("Archive e2e") ||
+    !archiveFound.startsWith("1 saved page\n") ||
+    !archiveFound.includes('page title: "Archive feed"') ||
+    archiveNotFound !== "No saved pages match\n" ||
+    !/--- page text ([0-9a-f]{8}): untrusted, from the web page ---\nFirst post\n[\s\S]*quillmarker[^\n]*\n--- end of page text \1 ---/.test(archiveShown)
+  ) {
+    throw new Error(`the archive did not give the pages back: ${JSON.stringify({ groupsAfterSave, archiveFound, archiveNotFound, archiveShown })}`);
+  }
+  const archiveRestored = JSON.parse(await runSurf("archive", "restore", feedPage.group, "--window-id", archiveWindow, "--json"));
+  const restoredGroups = await runSurf("tab.groups");
+  if (
+    archiveRestored.failed.length > 0 ||
+    archiveRestored.opened.length !== 2 ||
+    !new RegExp(`^Archive e2e \\(red, 2 tabs\\):\\n${archiveRestored.opened.map((page) => ` +${page.tabId}: .*`).join("\\n")}`, "m").test(restoredGroups)
+  ) {
+    throw new Error(`archive restore did not bring the tab group back: ${JSON.stringify({ archiveRestored, restoredGroups })}`);
+  }
+  if (!readFileSync(archiveDb).includes("quillmarker")) throw new Error("the archive's file does not hold the page's text");
+  await runSurf("archive", "forget", feedPage.id);
+  if (readFileSync(archiveDb).includes("quillmarker") || (await runSurf("archive", "search", "quillmarker")) !== "No saved pages match\n") {
+    throw new Error("archive forget left the page's text behind");
+  }
+  // Clearing a window leaves it open on the archive page, and commands that need no tab still run there (#578).
+  const archivePageUrl = `chrome-extension://${extensionId}/archive/archive.html`;
+  const clearedWindow = (await runSurf("window.new", `${baseUrl}/feed`)).match(/Window (\d+)/)[1];
+  await runSurf("archive", "save", "--window-id", clearedWindow, "--no-text", "--close");
+  await runSurf("window.focus", clearedWindow);
+  const clearedTabs = JSON.parse(await runSurf("tab.list", "--json")).filter((tab) => String(tab.windowId) === clearedWindow);
+  await runSurf("tab.groups");
+  if (clearedTabs.length !== 1 || clearedTabs[0].url !== archivePageUrl) {
+    throw new Error(`a cleared window did not stay open on the archive page: ${JSON.stringify(clearedTabs)}`);
+  }
+  await runSurf("window.close", clearedWindow);
+
+  // The toolbar icon: saves and closes its window's tabs, but not the excluded one, and shows them
+  // on the archive page, where the user searches, reopens and forgets.
+  const iconWindow = (await runSurf("window.new", `${baseUrl}/feed?icon`)).match(/Window (\d+)/)[1];
+  await runSurf("config", "unexclude", "bank.localhost");
+  await runSurf("tab.new", `http://bank.localhost:${port}/feed?icon`, "--window-id", iconWindow);
+  await runSurf("config", "exclude", "bank.localhost");
+  await runSurf("tab.new", `${baseUrl}/list?icon`, "--window-id", iconWindow);
+  const pageAt = async (url) => (await browser.pages()).find((page) => page.url() === url);
+  await waitFor(() => pageAt(`${baseUrl}/list?icon`), "the icon window's page");
+  const clickedPage = await pageAt(`${baseUrl}/list?icon`);
+  await clickedPage.bringToFront();
+  await clickedPage.triggerExtensionAction((await browser.extensions()).get(extensionId));
+  const iconWindowTabs = async () =>
+    JSON.parse(await runSurf("tab.list", "--json")).filter((tab) => String(tab.windowId) === iconWindow);
+  await waitFor(async () => (await iconWindowTabs()).length === 2, "the icon to close the window's tabs");
+  const archivePage = await pageAt(archivePageUrl);
+  const archiveText = (selector) => archivePage.evaluate((css) => document.querySelector(css)?.innerText ?? "", selector);
+  await waitFor(async () => (await archiveText("#notice")).includes("Saved and closed 2 tabs."), "the archive page's notice");
+  const savedNotice = await archiveText("#notice");
+  // Undo brings the two tabs back beside the one that stayed, and the archive keeps their pages.
+  const pressOnArchivePage = (label) => archivePage.evaluate((text) => {
+    [...document.querySelectorAll("button")].find((button) => button.textContent.startsWith(text) && !button.disabled).click();
+  }, label);
+  // First an undo whose tabs don't open: the notice offers to try again.
+  await archivePage.evaluate(() => {
+    const send = chrome.runtime.sendMessage;
+    chrome.runtime.sendMessage = async () => {
+      chrome.runtime.sendMessage = send;
+      return { result: { reopened: [], stillOpen: [], failed: [{ id: "a0", reason: "e2e failure" }] } };
+    };
+  });
+  await pressOnArchivePage("Undo");
+  await waitFor(async () => /No tab was reopened\.[\s\S]*e2e failure[\s\S]*Try again/.test(await archiveText("#notice")), "the archive page to offer another try");
+  await pressOnArchivePage("Try again");
+  await waitFor(async () => (await archiveText("#notice")).includes("2 tabs are open again. The archive keeps their pages."), "the archive page's undo");
+  const undoneTabs = (await iconWindowTabs()).map((tab) => tab.url);
+  const nothingLeft = await runSurfExpectingFailure("archive", "undo");
+  if (
+    undoneTabs.length !== 4 ||
+    undoneTabs.indexOf(`${baseUrl}/feed?icon`) > undoneTabs.indexOf(`${baseUrl}/list?icon`) ||
+    !undoneTabs.includes(`${baseUrl}/feed?icon`) ||
+    !nothingLeft.stderr.includes("Nothing is left to undo")
+  ) {
+    throw new Error(`undo did not bring the tabs back once: ${JSON.stringify({ undoneTabs, nothingLeft })}`);
+  }
+  for (const tab of await iconWindowTabs()) if (tab.url.endsWith("?icon") && tab.url.startsWith(baseUrl)) await runSurf("tab.close", "--id", String(tab.id));
+  // Organising: a tag, a note and a new group, from the page.
+  await archivePage.bringToFront();
+  await archivePage.click(".pages input[type=checkbox]");
+  await pressOnArchivePage("Add tag");
+  await archivePage.type("#write input", "E2E tag");
+  await archivePage.keyboard.press("Enter");
+  await waitFor(async () => (await archiveText("#tags")).includes("e2e tag"), "the archive page's tag");
+  // The same tag again changes nothing, and still unticks the page.
+  await archivePage.click(".pages input[type=checkbox]");
+  await pressOnArchivePage("Add tag");
+  await archivePage.type("#write input", "e2e tag");
+  await archivePage.keyboard.press("Enter");
+  await waitFor(() => archivePage.evaluate(() => document.querySelector("#move").disabled && !document.querySelector(".pages input:checked")), "the page to be unticked");
+  await archivePage.click(".pages input[type=checkbox]");
+  await pressOnArchivePage("Move to");
+  await archivePage.type("#write input", "E2E group");
+  await archivePage.keyboard.press("Enter");
+  await waitFor(async () => (await archiveText("#results")).includes("E2E group"), "the archive page's move");
+  const organised = JSON.parse(await runSurf("archive", "search", "--tag", "e2e tag", "--json"));
+  if (organised.total !== 1 || organised.pages[0].group.name !== "E2E group") {
+    throw new Error(`the archive page did not tag and move a page: ${JSON.stringify(organised)}`);
+  }
+  // Removing the tag by its × leaves the keyboard on the same page.
+  const focusAfterUntag = await archivePage.evaluate(async () => {
+    const button = document.querySelector('[data-key^="untag "]');
+    button.focus();
+    button.click();
+    while (document.querySelector('[data-key^="untag "]')) await new Promise((done) => setTimeout(done, 50));
+    return [document.activeElement.dataset.key, `note ${button.dataset.key.split(" ")[1]}`];
+  });
+  if (focusAfterUntag[0] !== focusAfterUntag[1]) throw new Error(`removing a tag lost the keyboard's place: ${focusAfterUntag}`);
+  await archivePage.type("#search", "quillmar");
+  await waitFor(async () => (await archiveText("#total")) === "1 page" && (await archiveText("#results mark")) === "quillmarker", "the archive page's search");
+  const iconProof = { tabs: await iconWindowTabs(), notice: savedNotice, results: await archiveText("#results") };
+  if (
+    !iconProof.tabs.some((tab) => tab.url === archivePageUrl && tab.active) ||
+    !iconProof.tabs.some((tab) => tab.url.includes("bank.localhost")) ||
+    !iconProof.notice.includes("bank.localhost is excluded (surf config exclude)") ||
+    !iconProof.results.includes("Archive feed")
+  ) {
+    throw new Error(`the toolbar icon did not save and show the window's tabs: ${JSON.stringify(iconProof)}`);
+  }
+  await archivePage.click("#results .page a");
+  await waitFor(async () => (await iconWindowTabs()).some((tab) => tab.active && tab.url === `${baseUrl}/feed?icon`), "a click on a saved page to reopen it");
+  await archivePage.bringToFront();
+  await archivePage.evaluate(() => [...document.querySelectorAll(".pages button")].find((button) => button.textContent === "Forget").click());
+  await archivePage.click('#confirm button[value="Forget page"]');
+  await waitFor(async () => (await archiveText("#results")).includes("No saved pages match."), "the archive page to forget");
+  if ((await runSurf("archive", "search", "quillmarker")) !== "No saved pages match\n") throw new Error("a page forgotten on the archive page is still found");
+
+  // A long list, put in the archive's file as another program would: what pages wrote stays text,
+  // a cut address is no link, and the list, its counts and the keyboard's place survive changes.
+  const { ArchiveStore } = require("../../native/archive-store.cjs");
+  const seeded = new ArchiveStore(join(home, ".surf/state"));
+  const seedGroup = { name: "Seeded" };
+  const seedSave = { savedAt: Date.now(), browserId: null };
+  const seed = (position, fields = {}) => seeded.addPage(
+    { position, url: `https://seed.test/${position}`, site: "seed.test", title: `Seed ${position}`, text: "seedword", textCut: false, linkReason: null, ...fields },
+    seedGroup, seedSave,
+  );
+  const cutUrl = `${baseUrl}/feed?long=${"x".repeat(3000)}end`;
+  seed(0, { title: '<img src="x" onerror="document.title=1"> hostile', url: "javascript:document.title=1", site: null });
+  seed(1, { title: "Cut address", url: cutUrl });
+  for (let position = 2; position < 120; position++) seed(position, position % 4 === 0 ? { site: "docs.seed.test" } : {});
+  const searchArchiveFor = (words) => archivePage.evaluate((text) => {
+    const box = document.querySelector("#search");
+    box.value = text;
+    box.dispatchEvent(new Event("input"));
+  }, words);
+  const focusKey = (key) => archivePage.evaluate((name) => document.querySelector(`[data-key="${name}"]`).focus(), key);
+  const focusedKey = () => archivePage.evaluate(() => document.activeElement.dataset.key ?? document.activeElement.tagName);
+  const rowKeys = () => archivePage.evaluate(() => [...document.querySelectorAll(".title")].map((title) => title.dataset.key));
+  await searchArchiveFor("seedword");
+  await waitFor(async () => (await archiveText("#total")) === "120 pages", "the archive page to list what another program saved");
+  await searchArchiveFor("hostile");
+  await waitFor(async () => (await archiveText("#total")) === "1 page", "the search for a hostile title");
+  const hostile = await archivePage.evaluate(() => ({
+    title: document.querySelector(".title").textContent, links: document.querySelectorAll("#results a").length,
+    images: document.querySelectorAll("#results img").length, pageTitle: document.title,
+  }));
+  if (!hostile.title.startsWith("<img") || hostile.links + hostile.images > 0 || hostile.pageTitle !== "Tab archive") {
+    throw new Error(`a saved page's title or address was not kept as text: ${JSON.stringify(hostile)}`);
+  }
+  await searchArchiveFor("cut address");
+  await waitFor(async () => (await archiveText("#results")).includes("Cut address"), "the search for a cut address");
+  await archivePage.click(".title", { button: "middle" });
+  await waitFor(async () => (await iconWindowTabs()).some((tab) => !tab.active && tab.url === cutUrl), "a middle click to reopen the whole address in the background");
+  // An error goes once the archive answers again.
+  await archivePage.evaluate(() => {
+    const send = chrome.runtime.sendMessage;
+    chrome.runtime.sendMessage = async () => {
+      chrome.runtime.sendMessage = send;
+      return { error: "e2e failure" };
+    };
+  });
+  await searchArchiveFor("");
+  await waitFor(async () => (await archiveText("#error")) === "e2e failure", "the archive page's error");
+  await searchArchiveFor("seedword");
+  await waitFor(async () => (await archiveText("#total")) === "120 pages" && (await archiveText("#error")) === "", "the error to go");
+  // The filter's count is what it gives, and it keeps the focus.
+  const seedCount = await archivePage.evaluate(() => document.querySelector('[data-key="site seed.test"] span').textContent);
+  await focusKey("site seed.test");
+  await archivePage.keyboard.press("Space");
+  await waitFor(async () => (await archiveText("#total")) === `${seedCount} pages`, "the site filter to give the pages it counted");
+  const focusAfterFilter = await focusedKey();
+  await archivePage.keyboard.press("Space");
+  await waitFor(async () => (await archiveText("#total")) === "120 pages", "the site filter to go");
+  await focusKey("more");
+  await archivePage.keyboard.press("Enter");
+  await waitFor(async () => (await rowKeys()).length === 100, "the list's next part");
+  const focusAfterMore = await focusedKey();
+  const expectedFocus = (await rowKeys())[50];
+  // Another writer to session storage leaves a list this long alone; a save elsewhere starts it again.
+  await archivePage.evaluate(async () => {
+    await chrome.storage.session.set({ e2eOther: 1 });
+    await chrome.storage.session.remove("e2eOther");
+    await new Promise((done) => setTimeout(done, 500));
+  });
+  const rowsAfterOther = (await rowKeys()).length;
+  // A note far down keeps the list's length and the keyboard's place. Without a search, whose best
+  // match first can change with a note.
+  await searchArchiveFor("");
+  await waitFor(async () => (await rowKeys()).length === 50, "the whole archive's list");
+  await focusKey("more");
+  await archivePage.keyboard.press("Enter");
+  await waitFor(async () => (await rowKeys()).length === 100, "the whole archive's next part");
+  const noteKey = (await rowKeys())[80].replace("open", "note");
+  await focusKey(noteKey);
+  await archivePage.keyboard.press("Enter");
+  await archivePage.type("#write textarea", "e2e note");
+  await archivePage.click('#write button[value="save"]');
+  await waitFor(async () => (await archiveText("#results")).includes("e2e note"), "the archive page's note");
+  const afterNote = { rows: (await rowKeys()).length, focus: await focusedKey() };
+  if (afterNote.rows !== 100 || afterNote.focus !== noteKey) throw new Error(`a note moved the archive page's list: ${JSON.stringify(afterNote)}`);
+  await searchArchiveFor("seedword");
+  await waitFor(async () => (await archiveText("#total")) === "120 pages", "the search to come back");
+  const newest = `open a${seed(500)}`;
+  await focusKey("more");
+  await archivePage.keyboard.press("Enter");
+  await waitFor(async () => (await archiveText("#total")) === "121 pages", "the list to start again after a save elsewhere");
+  const rowsAfterSave = await rowKeys();
+  await searchArchiveFor("seed 500");
+  await waitFor(async () => (await rowKeys()).join() === newest, "the search for the page saved elsewhere");
+  // Escape leaves the page and the focus as they were; forgetting the text keeps the page.
+  const forgetKey = newest.replace("open", "forget");
+  await focusKey(forgetKey);
+  await archivePage.keyboard.press("Enter");
+  await archivePage.waitForSelector("#confirm[open]");
+  await archivePage.keyboard.press("Escape");
+  // Chrome reports the closing up to 75 ms late, and the button does nothing until then.
+  await waitFor(() => archivePage.evaluate(() => !document.querySelector("#confirm").open && !document.querySelector("[aria-busy]")), "Escape to close the question");
+  const focusAfterEscape = await focusedKey();
+  await archivePage.keyboard.press("Enter");
+  await archivePage.click('#confirm button[value="Forget its text"]');
+  await waitFor(async () => (await archiveText("#results")).includes("link only: text forgotten"), "the archive page to forget a page's text");
+  const focusAfterForget = await focusedKey();
+  const listProof = { focusAfterFilter, focusAfterMore, expectedFocus, rowsAfterOther, distinct: new Set(rowsAfterSave).size, rows: rowsAfterSave.length, focusAfterEscape, focusAfterForget };
+  if (
+    focusAfterFilter !== "site seed.test" || focusAfterMore !== expectedFocus || rowsAfterOther !== 100 ||
+    listProof.rows !== 50 || listProof.distinct !== 50 || focusAfterEscape !== forgetKey || focusAfterForget !== forgetKey
+  ) {
+    throw new Error(`the archive page lost its list or the keyboard's place: ${JSON.stringify(listProof)}`);
+  }
+  seeded.close();
+  await runSurf("window.close", iconWindow);
+  await runSurf("window.close", archiveWindow);
+  await runSurf("config", "unexclude", "bank.localhost");
+
   // Site-scoped remote credentials, last because the host restarts with a TCP listener. The
   // listener's address is pinned to 127.0.0.1 (a preload, as the protocol tests do), since
   // SURF_LISTEN takes only Tailnet addresses. localhost stands in for the client's site; 127.0.0.1,
@@ -1964,6 +2281,7 @@ setInterval(() => {}, 60_000);
     newOther: await remoteSurf(scopedCredential, "tab.new", `${baseUrl}/fixture?scoped-other`),
     readOther: await remoteSurf(scopedCredential, "page.text", "--tab-id", otherTabId),
     tabList: await remoteSurf(scopedCredential, "tab.list"),
+    archive: await remoteSurf(scopedCredential, "archive", "search", "--site", "localhost"),
   });
   const full = {
     readOther: await remoteSurf(fullCredential, "page.text", "--tab-id", otherTabId),
@@ -1989,6 +2307,7 @@ setInterval(() => {}, 60_000);
     newOther: `Error: 127.0.0.1 is not one of ${scopedSites}`,
     readOther: `Error: The tab is on 127.0.0.1, which is not one of ${scopedSites}`,
     tabList: "Error: tab.list isn't allowed for a client limited to sites (localhost)",
+    archive: "Error: archive.search isn't allowed for a client limited to sites (localhost)",
     batchLeaves: `The tab is on 127.0.0.1, which is not one of ${scopedSites}`,
   };
   const scopedProof = { scopedAuthorize, fullAuthorize, scoped, full, tabsAfterScoped };
@@ -2026,6 +2345,7 @@ setInterval(() => {}, 60_000);
         upload: { viaButton: "resume.txt", viaInput: "cover.txt", noChooserMs },
         harvest: { replay: replayed.value.length, drive: driven.value.length, collect: collected.length },
         excludedSites: { refused: ["go", "tab.new", "network", "use"], excludeRefusal },
+        archive: { savedAs, leftOpen: archiveSaved.skipped.map((tab) => tab.reason) },
         scopedCredentials: { refused: Object.keys(scopedExpected), allowed: ["tab.new on a subdomain", "page.text on its tab"] },
         screenshotBytes: png.length,
         serviceWorker: workerTarget.url(),

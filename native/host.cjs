@@ -47,6 +47,7 @@ const { writeNetworkExport } = require("./network-export.cjs");
 const networkStore = require("./network-store.cjs");
 const { redactUrlSecrets } = require("./redaction.cjs");
 const { appendActivity, journalCommand } = require("./activity-journal.cjs");
+const { createArchive } = require("./archive.cjs");
 const { reserveReceipt, updateReceipt } = require("./playbook-receipts.cjs");
 const {
   activeRecords,
@@ -577,7 +578,7 @@ function sendOwnedExtensionMessage(request, message) {
 // ~/surf.json, so a change applies at once; a file that can't be read refuses (fails closed).
 // The same checks hold a site-scoped remote client (surf remote authorize --sites) to its sites.
 const SITE_URL_MESSAGES = new Set([
-  "EXECUTE_NAVIGATE", "NEW_TAB", "TABS_CREATE", "WINDOW_NEW", "SESSION_CREATE_TARGET", "GET_DIRECT_REQUEST_CONTEXT", "HEALTH_CHECK_URL", "SMOKE_TEST",
+  "EXECUTE_NAVIGATE", "NEW_TAB", "TABS_CREATE", "WINDOW_NEW", "SESSION_CREATE_TARGET", "GET_DIRECT_REQUEST_CONTEXT", "HEALTH_CHECK_URL", "SMOKE_TEST", "ARCHIVE_OPEN_TAB",
 ]);
 // Capture is checked per tab: a tab on an excluded site, by its current URL.
 const SITE_CAPTURE_MESSAGES = new Set([
@@ -946,6 +947,14 @@ async function handleVideoRequest(tool, args, msg, request) {
   }
   throw new VideoRecorderError("video_command_unknown", `Unknown video command: ${tool}`);
 }
+
+const archive = createArchive({ browserId: () => browserIdentity?.browserInstanceId ?? null });
+
+// request is null for what the user does on the archive page or with the toolbar icon.
+const archiveContext = (request) => ({
+  signal: request?.signal,
+  call: (type, fields, timeoutMs) => requestExtensionOrThrow(request, "archive", { type, ...fields }, timeoutMs),
+});
 
 function positiveId(value, name) {
   if (value === undefined || value === null || value === "") return undefined;
@@ -2294,6 +2303,12 @@ function handleToolRequest(msg, socket, requestContext = requestStorage.getStore
       .catch((error) => sendToolResponse(socket, originalId, null, error));
     return;
   }
+  if (tool.startsWith("archive.")) {
+    archive.run(tool, args || {}, archiveContext(requestContext))
+      .then((result) => sendToolResponse(socket, originalId, { output: JSON.stringify(result) }, null))
+      .catch((error) => sendToolResponse(socket, originalId, null, error));
+    return;
+  }
   if (tool.startsWith("video.")) {
     handleVideoRequest(tool, args || {}, msg, requestContext)
       .then((result) => sendToolResponse(socket, originalId, result, null))
@@ -3275,6 +3290,13 @@ function processInput() {
         continue;
       }
       
+      if (msg.type === "ARCHIVE_REQUEST") {
+        archive.runForUser(msg.command, msg.args || {}, archiveContext(null))
+          .then((result) => writeMessage({ id: msg.id, result }))
+          .catch((error) => writeMessage({ id: msg.id, error: error.message }));
+        continue;
+      }
+
       if (msg.type === "API_REQUEST") {
         handleApiRequest(msg, writeMessage);
         continue;

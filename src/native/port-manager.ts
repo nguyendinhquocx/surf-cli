@@ -4,7 +4,7 @@ import { applyHealth } from "./health";
 let nativePort: chrome.runtime.Port | null = null;
 let messageHandler: ((msg: any) => Promise<any>) | null = null;
 let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
-let pendingNativeRequests = new Map<number, { resolve: (value: any) => void; reject: (err: Error) => void }>();
+let pendingNativeRequests = new Map<string, { resolve: (value: any) => void; reject: (err: Error) => void }>();
 let nativeRequestId = 0;
 let nativeHostDisconnectHandler: (() => void | Promise<void>) | null = null;
 
@@ -56,7 +56,7 @@ export function initNativeMessaging(
   connect();
 }
 
-export function sendToNativeHost(msg: any): Promise<any> {
+export function sendToNativeHost(msg: any, timeoutMs = 10000): Promise<any> {
   return new Promise((resolve, reject) => {
     if (!nativePort) {
       reject(new Error("Native host not connected"));
@@ -69,7 +69,9 @@ export function sendToNativeHost(msg: any): Promise<any> {
       return;
     }
 
-    const id = ++nativeRequestId;
+    // The host numbers its own requests 1, 2, 3…, so these ids take a form it never uses: a host
+    // request must not pass for the reply to one of these.
+    const id = `ext-${++nativeRequestId}`;
     pendingNativeRequests.set(id, { resolve, reject });
     nativePort.postMessage({ ...msg, id });
 
@@ -78,7 +80,7 @@ export function sendToNativeHost(msg: any): Promise<any> {
         pendingNativeRequests.delete(id);
         reject(new Error("Native host request timeout"));
       }
-    }, 10000);
+    }, timeoutMs);
   });
 }
 

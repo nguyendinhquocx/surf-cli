@@ -34,9 +34,47 @@ describe("native port manager", () => {
   });
 });
 
+describe("extension and host requests in flight together", () => {
+  afterEach(() => {
+    resetChromeMock();
+  });
+
+  it("never gives one side's request the other side's message, though both count from 1", async () => {
+    vi.resetModules();
+    const chrome = createChromeMock() as any;
+    (globalThis as any).chrome = chrome;
+    const port = {
+      postMessage: vi.fn(),
+      onMessage: { addListener: vi.fn() },
+      onDisconnect: { addListener: vi.fn() },
+    };
+    chrome.runtime.connectNative.mockReturnValue(port);
+    const { initNativeMessaging, sendToNativeHost } = await import(
+      "../../../src/native/port-manager"
+    );
+    const handler = vi.fn().mockResolvedValue({ tabs: [] });
+    initNativeMessaging(handler);
+    const receive = port.onMessage.addListener.mock.calls[0][0] as (msg: any) => Promise<void>;
+
+    const auth = sendToNativeHost({ type: "GET_AUTH" });
+    const sent = port.postMessage.mock.lastCall?.[0];
+    expect(sent.type).toBe("GET_AUTH");
+
+    // The host's first tool request, which it numbers 1, arrives before the reply.
+    await receive({ type: "LIST_TABS", id: 1 });
+    expect(handler).toHaveBeenCalledWith({ type: "LIST_TABS", id: 1 });
+    expect(port.postMessage).toHaveBeenLastCalledWith({ id: 1, tabs: [] });
+
+    await receive({ id: sent.id, auth: "token" });
+    expect(await auth).toEqual({ id: sent.id, auth: "token" });
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("toolbar health badge", () => {
   const RED = "#C03647";
   const AMBER = "#A85B00";
+  const CONNECTED = "Connected · click to save and close this window's tabs";
 
   async function connect(extensionVersion = "2.26.0") {
     vi.resetModules();
@@ -66,11 +104,11 @@ describe("toolbar health badge", () => {
     resetChromeMock();
   });
 
-  it("shows no badge and the title Connected when the host is ready on the same version", async () => {
+  it("shows no badge and what a click does when the host is ready on the same version", async () => {
     const { receive, settle, badge } = await connect("2.26.0");
     await receive({ type: "HOST_READY", hostVersion: "2.26.0" });
     await settle();
-    expect(badge()).toMatchObject({ text: "", title: "Connected" });
+    expect(badge()).toMatchObject({ text: "", title: CONNECTED });
   });
 
   it("shows a red × when the host goes down, and clears it when the host is back", async () => {
@@ -83,7 +121,7 @@ describe("toolbar health badge", () => {
 
     await receive({ type: "HOST_READY", hostVersion: "2.26.0" });
     await settle();
-    expect(badge()).toMatchObject({ text: "", title: "Connected" });
+    expect(badge()).toMatchObject({ text: "", title: CONNECTED });
   });
 
   it("shows the red × when the host is not installed", async () => {
@@ -136,6 +174,6 @@ describe("toolbar health badge", () => {
     const { receive, settle, badge } = await connect("2.27.0");
     await receive({ type: "HOST_READY" });
     await settle();
-    expect(badge()).toMatchObject({ text: "", title: "Connected" });
+    expect(badge()).toMatchObject({ text: "", title: CONNECTED });
   });
 });

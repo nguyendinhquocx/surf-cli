@@ -86,6 +86,25 @@ describe("tool scope classification", () => {
     });
   });
 
+  it("never counts an archive command as work on one tab, which a site-limited client may do", () => {
+    for (const name of [
+      "save",
+      "search",
+      "show",
+      "restore",
+      "forget",
+      "private",
+      "tag",
+      "note",
+      "move",
+      "undo",
+    ]) {
+      expect(classifyTool(`archive.${name}`).targetUse).not.toBe("default-tab");
+    }
+    expect(classifyTool("archive.save")).toMatchObject({ scope: "browser-read" });
+    expect(classifyTool("archive.save", { close: true })).toMatchObject({ scope: "browser-write" });
+  });
+
   it("fails conservative for unclassified browser commands", () => {
     expect(classifyTool("future.browser.command")).toMatchObject({
       scope: "browser-write",

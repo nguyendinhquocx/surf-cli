@@ -33,6 +33,9 @@ const PROVIDER_DEFAULT_TIMEOUT_SECONDS = {
   "playbook.record.stop": 300,
   "network.wait": 30,
   collect: 300,
+  "archive.save": 300,
+  "archive.restore": 300,
+  "archive.undo": 300,
 };
 
 function resolveRequestDeadlineMs(tool, args = {}) {
