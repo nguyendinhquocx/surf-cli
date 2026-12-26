@@ -210,7 +210,8 @@ function fixturePages(request, { crossOriginBase }) {
     return `<!doctype html><html><head><title>Native dialog fixture</title></head>
 <body><main><button id="alert" onclick="alert('hi')">Alert</button>
 <button id="confirm" onclick="document.querySelector('#answer').textContent = confirm('Sure?') ? 'yes' : 'no'">Confirm</button>
-<p id="answer">none</p></main></body></html>`;
+<p id="answer">none</p>
+<button id="late" onclick="setTimeout(() => alert('late'), 200)">Late alert</button></main></body></html>`;
   }
   if (url.pathname === "/upload") {
     return `<!doctype html><html><head><title>Upload fixture</title>
@@ -764,6 +765,21 @@ setInterval(() => {}, 60_000);
   if (!fixtureTab?.id) {
     throw new Error(`tab.list did not report the navigated fixture tab: ${JSON.stringify(tabs)}`);
   }
+
+  // Extension APIs read a URL without a scheme as a file of the extension's own (#592).
+  await runSurf("go", `127.0.0.1:${address.port}/fixture?typed`, "--tab-id", String(fixtureTab.id), "--no-screenshot");
+  const typedUrl = JSON.parse(await runSurf("tab.list", "--json")).find((tab) => tab.id === fixtureTab.id)?.url;
+  if (typedUrl !== `${fixtureUrl}?typed`) throw new Error(`go to a URL without a scheme opened ${typedUrl}`);
+
+  // Chrome refuses port 1, and a data: URL in an open tab (#608).
+  for (const [url, message] of [
+    ["http://127.0.0.1:1/", "http://127.0.0.1:1/ failed to load (net::ERR_UNSAFE_PORT)"],
+    ["data:text/html,<p>inline</p>", "Chrome doesn't let extensions open a data: URL in an open tab."],
+  ]) {
+    const failed = await runSurfExpectingFailure("go", url, "--tab-id", String(fixtureTab.id), "--no-screenshot");
+    if (!failed.stderr.includes(message)) throw new Error(`go ${url} did not say why it failed: ${JSON.stringify(failed)}`);
+  }
+  await runSurf("go", navigationUrl, "--tab-id", String(fixtureTab.id), "--no-screenshot");
 
   // A window-mode session keeps its tab in its own window, not the focused one (#403).
   const sessionUrl = `${fixtureUrl}?session-window`;
@@ -1578,6 +1594,13 @@ setInterval(() => {}, 60_000);
       throw new Error("dialog.accept did not close the alert");
     }
   }
+  // The page opens this one after the click has returned, while surf waits for it to settle (#581).
+  const lateClickAt = Date.now();
+  const late = await runSurf("click", "--selector", "#late", "--tab-id", cdpDialogTab, "--no-screenshot");
+  if (late.trim() !== `OK\n${nativeDialogNotice("alert", "late")}` || Date.now() - lateClickAt > 5_000) {
+    throw new Error(`a dialog opened during the settle wait was not reported at once (${Date.now() - lateClickAt} ms): ${late}`);
+  }
+  await runSurf("dialog.accept", "--tab-id", cdpDialogTab, "--no-screenshot");
   await runSurf("tab.close", "--id", cdpDialogTab, "--json");
   // Content-script click (ref) on a tab no command has attached the debugger to yet.
   const refDialogTab = String(tabIdFromOutput(await runSurf("tab.new", `${baseUrl}/native-dialog`)));
